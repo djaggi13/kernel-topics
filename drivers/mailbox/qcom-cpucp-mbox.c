@@ -25,32 +25,56 @@
 #define APSS_CPUCP_RX_MBOX_EN			0x4c00
 #define APSS_CPUCP_RX_MBOX_CMD_MASK		GENMASK_ULL(63, 0)
 
+/*
+ * A single APSS instance owns the shared Rx register space and can drive up to
+ * this many independent PDP Tx windows.  Each window has its own Tx register
+ * base; the Rx status word is shared, so an Rx status bit maps to exactly one
+ * receiving channel across all windows.
+ */
+#define APSS_CPUCP_MAX_TX_WINDOWS		8
+
 /**
  * struct qcom_cpucp_mbox_data - Per-hardware mailbox configuration data
- * @num_chans:			Number of IPC channels supported by this hardware
+ * @num_chans: Number of channel indices supported by each Tx window
  */
 struct qcom_cpucp_mbox_data {
 	int num_chans;
 };
 
 /**
+ * struct qcom_cpucp_mbox_chan - Per-channel private data
+ * @tx_base:	Fixed Tx register base of the window this channel drives
+ * @index:	Channel index within the window; also the Rx status bit
+ */
+struct qcom_cpucp_mbox_chan {
+	void __iomem *tx_base;
+	unsigned int index;
+};
+
+/**
  * struct qcom_cpucp_mbox - Holder for the mailbox driver
- * @chans:			The mailbox channel
- * @mbox:			The mailbox controller
- * @tx_base:			Base address of the CPUCP tx registers
- * @rx_base:			Base address of the CPUCP rx registers
+ * @chans:	The mailbox channels (num_tx * num_chans of them)
+ * @mbox:	The mailbox controller
+ * @rx_base:	Shared base address of the CPUCP Rx registers
+ * @rx_owner:	Rx-bit -> owning channel map (num_chans entries)
+ * @rx_enabled:	Software RX enable mask, protected by @en_lock
+ * @en_lock:	Rx lock
+ * @irq:		Shared Rx interrupt, drained before client detachment
+ * @num_chans:	Number of Rx status bits per window
+ * @num_tx:	Number of Tx windows
  */
 struct qcom_cpucp_mbox {
 	struct mbox_chan *chans;
 	struct mbox_controller mbox;
-	void __iomem *tx_base;
 	void __iomem *rx_base;
+	struct mbox_chan **rx_owner;
+	u64 rx_enabled;
+	/* Protects Rx ownership, enable state and shared Rx register access. */
+	spinlock_t en_lock;
+	int irq;
+	int num_chans;
+	int num_tx;
 };
-
-static inline int channel_number(struct mbox_chan *chan)
-{
-	return chan - chan->mbox->chans;
-}
 
 static irqreturn_t qcom_cpucp_mbox_irq_fn(int irq, void *data)
 {
@@ -60,27 +84,32 @@ static irqreturn_t qcom_cpucp_mbox_irq_fn(int irq, void *data)
 
 	status = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_STAT);
 
-	for_each_set_bit(i, (unsigned long *)&status, cpucp->mbox.num_chans) {
-		u64 val = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_CMD(i));
-		struct mbox_chan *chan = &cpucp->chans[i];
-		struct mbox_client *cl;
+	for_each_set_bit(i, (unsigned long *)&status, cpucp->num_chans) {
+		struct mbox_chan *chan;
 		unsigned long flags;
+		u64 val;
+
+		spin_lock_irqsave(&cpucp->en_lock, flags);
+		/* Shutdown keeps the owner reserved while its callbacks drain. */
+		if (!(cpucp->rx_enabled & BIT_ULL(i))) {
+			spin_unlock_irqrestore(&cpucp->en_lock, flags);
+			continue;
+		}
+
+		chan = cpucp->rx_owner[i];
+		val = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_CMD(i));
+		writeq(BIT_ULL(i), cpucp->rx_base + APSS_CPUCP_RX_MBOX_CLEAR);
+		spin_unlock_irqrestore(&cpucp->en_lock, flags);
 
 		/*
-		 * Provide mutual exclusion with changes to chan->cl.
-		 * Save cl locally and clear the HW interrupt inside the lock,
-		 * then invoke mbox_chan_received_data() outside the lock to
-		 * avoid a PREEMPT_RT self-deadlock: mbox_chan_received_data()
+		 * Shutdown drains this IRQ before the client can be detached.
+		 * Invoke mbox_chan_received_data() outside driver and channel
+		 * locks to avoid a PREEMPT_RT self-deadlock: mbox_chan_received_data()
 		 * can call back into mbox_send_message() via scmi_rx_callback()
 		 * -> mailbox_clear_channel(), which re-acquires chan->lock
 		 * (converted to an rt_spinlock under PREEMPT_RT).
 		 */
-		spin_lock_irqsave(&chan->lock, flags);
-		cl = chan->cl;
-		writeq(BIT(i), cpucp->rx_base + APSS_CPUCP_RX_MBOX_CLEAR);
-		spin_unlock_irqrestore(&chan->lock, flags);
-
-		if (cl)
+		if (chan)
 			mbox_chan_received_data(chan, &val);
 	}
 
@@ -89,32 +118,52 @@ static irqreturn_t qcom_cpucp_mbox_irq_fn(int irq, void *data)
 
 static int qcom_cpucp_mbox_startup(struct mbox_chan *chan)
 {
-	struct qcom_cpucp_mbox *cpucp = container_of(chan->mbox, struct qcom_cpucp_mbox, mbox);
-	unsigned long chan_id = channel_number(chan);
-	u64 val;
+	struct qcom_cpucp_mbox *cpucp = container_of(chan->mbox,
+						     struct qcom_cpucp_mbox, mbox);
+	struct qcom_cpucp_mbox_chan *mchan = chan->con_priv;
+	unsigned long flags;
 
-	val = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
-	val |= BIT(chan_id);
-	writeq(val, cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
+	spin_lock_irqsave(&cpucp->en_lock, flags);
+	/* The first channel started for an index owns its shared Rx interrupt. */
+	if (!cpucp->rx_owner[mchan->index]) {
+		cpucp->rx_owner[mchan->index] = chan;
+		cpucp->rx_enabled |= BIT_ULL(mchan->index);
+		writeq(cpucp->rx_enabled, cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
+	}
+	spin_unlock_irqrestore(&cpucp->en_lock, flags);
 
 	return 0;
 }
 
 static void qcom_cpucp_mbox_shutdown(struct mbox_chan *chan)
 {
-	struct qcom_cpucp_mbox *cpucp = container_of(chan->mbox, struct qcom_cpucp_mbox, mbox);
-	unsigned long chan_id = channel_number(chan);
-	u64 val;
+	struct qcom_cpucp_mbox *cpucp = container_of(chan->mbox,
+						     struct qcom_cpucp_mbox, mbox);
+	struct qcom_cpucp_mbox_chan *mchan = chan->con_priv;
+	unsigned long flags;
 
-	val = readq(cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
-	val &= ~BIT(chan_id);
-	writeq(val, cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
+	spin_lock_irqsave(&cpucp->en_lock, flags);
+	if (cpucp->rx_owner[mchan->index] != chan) {
+		spin_unlock_irqrestore(&cpucp->en_lock, flags);
+		return;
+	}
+
+	cpucp->rx_enabled &= ~BIT_ULL(mchan->index);
+	writeq(cpucp->rx_enabled, cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
+	spin_unlock_irqrestore(&cpucp->en_lock, flags);
+
+	/* Keep this owner reserved until callbacks using it have finished. */
+	synchronize_irq(cpucp->irq);
+
+	spin_lock_irqsave(&cpucp->en_lock, flags);
+	/* Existing Tx-only channels do not automatically inherit Rx. */
+	cpucp->rx_owner[mchan->index] = NULL;
+	spin_unlock_irqrestore(&cpucp->en_lock, flags);
 }
 
 static int qcom_cpucp_mbox_send_data(struct mbox_chan *chan, void *data)
 {
-	struct qcom_cpucp_mbox *cpucp = container_of(chan->mbox, struct qcom_cpucp_mbox, mbox);
-	unsigned long chan_id = channel_number(chan);
+	struct qcom_cpucp_mbox_chan *mchan = chan->con_priv;
 	u32 *val = data;
 
 	/*
@@ -125,9 +174,33 @@ static int qcom_cpucp_mbox_send_data(struct mbox_chan *chan, void *data)
 	if (!val)
 		return 0;
 
-	writel(*val, cpucp->tx_base + APSS_CPUCP_TX_MBOX_CMD(chan_id) + APSS_CPUCP_MBOX_CMD_OFF);
+	writel(*val, mchan->tx_base + APSS_CPUCP_TX_MBOX_CMD(mchan->index) +
+	       APSS_CPUCP_MBOX_CMD_OFF);
 
 	return 0;
+}
+
+static struct mbox_chan *qcom_cpucp_mbox_xlate(struct mbox_controller *mbox,
+					       const struct of_phandle_args *sp)
+{
+	struct qcom_cpucp_mbox *cpucp = container_of(mbox,
+						     struct qcom_cpucp_mbox, mbox);
+	unsigned int window, index;
+
+	if (sp->args_count == 1) {
+		window = 0;
+		index = sp->args[0];
+	} else if (sp->args_count == 2) {
+		window = sp->args[0];
+		index = sp->args[1];
+	} else {
+		return ERR_PTR(-EINVAL);
+	}
+
+	if (window >= cpucp->num_tx || index >= cpucp->num_chans)
+		return ERR_PTR(-EINVAL);
+
+	return &cpucp->chans[window * cpucp->num_chans + index];
 }
 
 static const struct mbox_chan_ops qcom_cpucp_mbox_chan_ops = {
@@ -139,10 +212,11 @@ static const struct mbox_chan_ops qcom_cpucp_mbox_chan_ops = {
 static int qcom_cpucp_mbox_probe(struct platform_device *pdev)
 {
 	const struct qcom_cpucp_mbox_data *data;
+	struct qcom_cpucp_mbox_chan *mchans;
 	struct device *dev = &pdev->dev;
 	struct qcom_cpucp_mbox *cpucp;
 	struct mbox_controller *mbox;
-	int irq, ret;
+	int i, j, ret, ntx;
 
 	data = of_device_get_match_data(dev);
 	if (!data)
@@ -152,28 +226,58 @@ static int qcom_cpucp_mbox_probe(struct platform_device *pdev)
 	if (!cpucp)
 		return -ENOMEM;
 
-	cpucp->chans = devm_kzalloc_objs(dev, *cpucp->chans, data->num_chans);
-	if (!cpucp->chans)
-		return -ENOMEM;
+	spin_lock_init(&cpucp->en_lock);
 
+	/* reg[0] = shared Rx space; reg[1..N] = per-window Tx spaces. */
 	cpucp->rx_base = devm_of_iomap(dev, dev->of_node, 0, NULL);
 	if (IS_ERR(cpucp->rx_base))
 		return PTR_ERR(cpucp->rx_base);
 
-	cpucp->tx_base = devm_of_iomap(dev, dev->of_node, 1, NULL);
-	if (IS_ERR(cpucp->tx_base))
-		return PTR_ERR(cpucp->tx_base);
+	ret = of_property_count_elems_of_size(dev->of_node, "reg",
+					      sizeof(u32) * (of_n_addr_cells(dev->of_node) +
+							     of_n_size_cells(dev->of_node)));
+	if (ret < 0)
+		return ret;
+	if (ret < 2 || ret > APSS_CPUCP_MAX_TX_WINDOWS + 1)
+		return dev_err_probe(dev, -EINVAL, "Invalid number of register regions\n");
+	ntx = ret - 1;
+
+	cpucp->num_tx = ntx;
+	cpucp->num_chans = data->num_chans;
+
+	cpucp->chans = devm_kzalloc_objs(dev, *cpucp->chans, ntx * cpucp->num_chans);
+	mchans = devm_kzalloc_objs(dev, *mchans, ntx * cpucp->num_chans);
+	cpucp->rx_owner = devm_kzalloc_objs(dev, *cpucp->rx_owner, cpucp->num_chans);
+	if (!cpucp->chans || !mchans || !cpucp->rx_owner)
+		return -ENOMEM;
+
+	for (i = 0; i < ntx; i++) {
+		void __iomem *tx_base;
+
+		tx_base = devm_of_iomap(dev, dev->of_node, i + 1, NULL);
+		if (IS_ERR(tx_base))
+			return PTR_ERR(tx_base);
+
+		for (j = 0; j < cpucp->num_chans; j++) {
+			int slot = i * cpucp->num_chans + j;
+
+			mchans[slot].tx_base = tx_base;
+			mchans[slot].index = j;
+			cpucp->chans[slot].con_priv = &mchans[slot];
+		}
+	}
 
 	writeq(0, cpucp->rx_base + APSS_CPUCP_RX_MBOX_EN);
 	writeq(0, cpucp->rx_base + APSS_CPUCP_RX_MBOX_CLEAR);
 	writeq(0, cpucp->rx_base + APSS_CPUCP_RX_MBOX_MAP);
 
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;
+	cpucp->irq = platform_get_irq(pdev, 0);
+	if (cpucp->irq < 0)
+		return cpucp->irq;
 
-	ret = devm_request_irq(dev, irq, qcom_cpucp_mbox_irq_fn,
-			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND, "apss_cpucp_mbox", cpucp);
+	ret = devm_request_irq(dev, cpucp->irq, qcom_cpucp_mbox_irq_fn,
+			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND,
+			       "apss_cpucp_mbox", cpucp);
 	if (ret < 0)
 		return ret;
 
@@ -181,9 +285,10 @@ static int qcom_cpucp_mbox_probe(struct platform_device *pdev)
 
 	mbox = &cpucp->mbox;
 	mbox->dev = dev;
-	mbox->num_chans = data->num_chans;
+	mbox->num_chans = ntx * cpucp->num_chans;
 	mbox->chans = cpucp->chans;
 	mbox->ops = &qcom_cpucp_mbox_chan_ops;
+	mbox->of_xlate = qcom_cpucp_mbox_xlate;
 
 	ret = devm_mbox_controller_register(dev, mbox);
 	if (ret)
