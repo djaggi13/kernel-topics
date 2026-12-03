@@ -9,9 +9,13 @@ title: Qualcomm Technologies, Inc. CPUCP Mailbox Controller
 maintainers:
   - Sibi Sankar <quic_sibis@quicinc.com>
 
-description:
+description: |
   The CPUSS Control Processor (CPUCP) mailbox controller enables communication
   between AP and CPUCP by acting as a doorbell between them.
+
+  The mailbox has a shared Rx status register. Each bit represents one channel
+  index. Multiple windows can use the same index for Tx (independent Tx
+  registers), but only one window can own the Rx interrupt for that index.
 
 properties:
   compatible:
@@ -29,15 +33,26 @@ properties:
           - qcom,x1e80100-cpucp-mbox
 
   reg:
+    minItems: 2
+    maxItems: 9
+    additionalItems: true
     items:
       - description: CPUCP rx register region
-      - description: CPUCP tx register region
+      - description: CPUCP tx register region (window 0; additional windows may follow)
 
   interrupts:
     maxItems: 1
 
   "#mbox-cells":
-    const: 1
+    description: |
+      Number of cells in the mailbox specifier.
+      - 1 cell: <index> selects a channel on Tx window 0 (legacy format).
+      - 2 cells: <window index> <channel index> selects a channel on a Tx window.
+
+      The Rx status register is shared across all windows. The first channel
+      requested for a given index becomes its Rx owner, independent of the
+      specifier format.
+    enum: [1, 2]
 
 required:
   - compatible
@@ -56,4 +71,15 @@ examples:
         reg = <0x17430000 0x10000>, <0x18830000 0x10000>;
         interrupts = <GIC_SPI 28 IRQ_TYPE_LEVEL_HIGH>;
         #mbox-cells = <1>;
+    };
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    mailbox@17430000 {
+        compatible = "qcom,nord-cpucp-mbox", "qcom,x1e80100-cpucp-mbox";
+        reg = <0x17430000 0x10000>,
+              <0x18830000 0x10000>,
+              <0x18840000 0x10000>;
+        interrupts = <GIC_SPI 28 IRQ_TYPE_LEVEL_HIGH>;
+        #mbox-cells = <2>;
     };
